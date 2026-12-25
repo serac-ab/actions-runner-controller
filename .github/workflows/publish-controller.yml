@@ -1,0 +1,78 @@
+# Publishes ARC 0.15.1 plus upstream PR 4783 (https://github.com/actions/actions-runner-controller/pull/4783).
+# main is upstream tag gha-runner-scale-set-0.15.1 with that PR's four commits on top; a change
+# to either needs a new IMAGE_TAG, since a published tag is never overwritten.
+name: Publish controller
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-controller
+
+env:
+  IMAGE: ghcr.io/serac-ab/gha-runner-scale-set-controller
+  IMAGE_TAG: 0.15.1-4783.1
+  # What the binaries report. ARC deletes every scale set whose version label it does not
+  # accept (apis/actions.github.com/v1alpha1/version.go), so this is a plain 0.15.x.
+  VERSION: 0.15.1
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test the touched packages
+        run: |
+          k8s=$(go list -m -f '{{ .Version }}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')
+          KUBEBUILDER_ASSETS=$(go tool sigs.k8s.io/controller-runtime/tools/setup-envtest use "$k8s" -p path)
+          export KUBEBUILDER_ASSETS
+          go test ./apis/actions.github.com/... ./cmd/ghalistener/... ./controllers/actions.github.com/...
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite a published tag
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$IMAGE_TAG is already published; bump IMAGE_TAG"
+            exit 1
+          fi
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT_SHA=${{ github.sha }}
+          # Upstream's Dockerfile names its bases by tag; these pin the digests.
+          build-contexts: |
+            golang:1.27.3=docker-image://docker.io/library/golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e
+            gcr.io/distroless/static:nonroot=docker-image://gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Print the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$IMAGE:$IMAGE_TAG@$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
